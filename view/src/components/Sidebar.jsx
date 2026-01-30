@@ -47,6 +47,11 @@ export default function Sidebar() {
         }
     };
 
+    const handleCancel = () => {
+        window.electronAPI.cancelChat();
+        setThinking(false);
+    };
+
     return (
         <div className={`
       fixed left-0 top-14 bottom-0 w-80
@@ -70,20 +75,45 @@ export default function Sidebar() {
                         </div>
                     </div>
                 ) : (
-                    chat.messages.map((msg, idx) => (
-                        <div key={idx} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                            <div className={`
-                max-w-[85%] px-3 py-2 rounded-lg
-                ${msg.role === 'user'
-                                    ? 'bg-blue-600 text-white'
-                                    : 'glassmorphism text-white/90'
-                                }
-              `}>
-                                <p className="text-sm whitespace-pre-wrap">{msg.content}</p>
+                    chat.messages.map((msg, idx) => {
+                        const isUser = msg.role === 'user';
+                        const content = typeof msg.content === 'string' ? msg.content : msg.content.answer;
+                        const sources = typeof msg.content === 'object' ? msg.content.sources : [];
+
+                        return (
+                            <div key={idx} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+                                <div className={`
+                                    max-w-[85%] px-3 py-2 rounded-lg mb-1
+                                    ${isUser
+                                        ? 'bg-blue-600 text-white'
+                                        : 'glassmorphism text-white/90'
+                                    }
+                                `}>
+                                    <p className="text-sm whitespace-pre-wrap">{content}</p>
+                                </div>
+
+                                {!isUser && sources && sources.length > 0 && (
+                                    <div className="ml-2 mb-2 flex flex-col gap-1 max-w-[85%]">
+                                        <p className="text-xs text-white/40 font-medium uppercase tracking-wider mb-0.5">Sources</p>
+                                        {sources.map((source, sIdx) => (
+                                            <button
+                                                key={sIdx}
+                                                onClick={() => useStore.getState().selectFile(source.file_id)}
+                                                className="text-left text-xs bg-white/5 hover:bg-white/10 border border-white/10 rounded px-2 py-1.5 transition flex items-center gap-2 group"
+                                            >
+                                                <svg className="w-3 h-3 text-white/40 group-hover:text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                                                </svg>
+                                                <span className="truncate text-white/60 group-hover:text-white max-w-[180px]">
+                                                    {source.path.split(/[/\\]/).pop()}
+                                                </span>
+                                            </button>
+                                        ))}
+                                    </div>
+                                )}
                             </div>
-                        </div>
-                    ))
-                )}
+                        );
+                    })
 
                 {chat.is_thinking && (
                     <div className="flex justify-start">
@@ -116,16 +146,28 @@ export default function Sidebar() {
                      placeholder-white/30 focus:outline-none focus:border-white/30
                      disabled:opacity-50 disabled:cursor-not-allowed transition"
                     />
-                    <button
-                        onClick={handleSend}
-                        disabled={!input.trim() || chat.is_thinking}
-                        className="px-4 py-2 bg-blue-600 hover:bg-blue-700 rounded-lg
-                     disabled:opacity-50 disabled:cursor-not-allowed transition"
-                    >
-                        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
-                        </svg>
-                    </button>
+
+                    {chat.is_thinking ? (
+                        <button
+                            onClick={handleCancel}
+                            className="px-4 py-2 bg-red-500/20 hover:bg-red-500/40 text-red-300 border border-red-500/30 rounded-lg transition-colors"
+                        >
+                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <rect x="6" y="6" width="12" height="12" rx="2" />
+                            </svg>
+                        </button>
+                    ) : (
+                        <button
+                            onClick={handleSend}
+                            disabled={!input.trim()}
+                            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 rounded-lg
+                         disabled:opacity-50 disabled:cursor-not-allowed transition"
+                        >
+                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
+                            </svg>
+                        </button>
+                    )}
                 </div>
             </div>
         </div>

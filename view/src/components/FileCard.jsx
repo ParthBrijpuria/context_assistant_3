@@ -9,7 +9,7 @@ function formatRelativeTime(timestamp) {
     return `${Math.floor(seconds / 86400)}d ago`;
 }
 
-export default function FileCard({ file }) {
+export default function FileCard({ file, isSelected }) {
     const [isHovered, setIsHovered] = useState(false);
 
     const handleReindex = () => {
@@ -39,7 +39,10 @@ export default function FileCard({ file }) {
 
     return (
         <div
-            className="glassmorphism p-4 rounded-xl hover:bg-white/10 group transition cursor-pointer"
+            id={`file-card-${file.id}`}
+            className={`glassmorphism p-4 rounded-xl hover:bg-white/10 group transition cursor-pointer
+            ${isSelected ? 'ring-2 ring-blue-500 bg-blue-500/10' : ''}
+            `}
             onMouseEnter={() => setIsHovered(true)}
             onMouseLeave={() => setIsHovered(false)}
         >

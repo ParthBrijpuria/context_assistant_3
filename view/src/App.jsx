@@ -40,6 +40,17 @@ export default function App() {
         cleanups.push(window.electronAPI.on('chat:thinking', (data) => {
             console.log('Thinking:', data.status);
             setThinking(data.status);
+
+            // Failsafe: timeout after 15s to prevent infinite spinner
+            if (data.status) {
+                setTimeout(() => {
+                    const { chat, setThinking } = useStore.getState();
+                    if (chat.is_thinking) {
+                        console.warn('Thinking timeout - resetting state');
+                        setThinking(false);
+                    }
+                }, 15000);
+            }
         }));
 
         // Keyboard shortcuts

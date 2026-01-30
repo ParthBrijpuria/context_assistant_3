@@ -1,473 +1,546 @@
 # %% imports
 import sys
 import json
-import lancedb
-import numpy as np
-import os
 import time
-from collections import Counter
-import requests
+import os
+import threading
+import queue
+import traceback
+from pathlib import Path
+
+# Lightweight local embeddings
+from sentence_transformers import SentenceTransformer
+
+# LanceDB for vector storage
+import lancedb
 
 # %% config
-# Ensure absolute path irrespective of CWD
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, '.context_data')
-db = lancedb.connect(DB_PATH)
+DB_PATH = os.path.join(os.path.dirname(__file__), ".context_data")
+# Using a slightly larger model for better semantic understanding if available, 
+# but staying with MiniLM for speed/local constraints as per Phase 2.
+EMBEDDING_MODEL = "all-MiniLM-L6-v2" 
 
-# Using Groq API (OpenAI-compatible, extremely fast)
-import requests
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+# Text extensions allowed for indexing and summarization
+ALLOWED_EXTENSIONS = ('.py', '.js', '.jsx', '.ts', '.tsx', '.txt', '.md', '.json', '.html', '.css', '.csv')
 
-# Model - Groq offers fast, free models
-# Options: "llama-3.1-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768"
-CHAT_MODEL = "llama-3.1-8b-instant"  # Fastest model
+# Category mapping
+CATEGORY_MAP = {
+    'code': {'.py', '.js', '.jsx', '.ts', '.tsx', '.java', '.c', '.cpp', '.h', '.go', '.rs', '.php', '.rb'},
+    'config': {'.json', '.yaml', '.yml', '.toml', '.ini', '.env', '.gitignore', '.conf'},
+    'data': {'.csv', '.sql', '.db', '.sqlite', '.parquet'},
+    'doc': {'.md', '.txt', '.pdf', '.docx', '.rst'},
+    'web': {'.html', '.css', '.scss', '.less', '.xml'},
+    'asset': {'.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.mp3', '.mp4', '.wav'}
+}
 
-# Initialize table
+# %% init
+sys.stderr.write("Python worker starting...\n")
+sys.stderr.flush()
+
+# Load embedding model
 try:
-    tbl = db.open_table("files")
-except:
-    pass 
+    model = SentenceTransformer(EMBEDDING_MODEL)
+    sys.stderr.write(f"Loaded embedding model: {EMBEDDING_MODEL}\n")
+except Exception as e:
+    sys.stderr.write(f"Error loading model: {str(e)}\n")
+    model = None
 
-# %% core_logic
-def get_embedding(text):
-    try:
-        # Retry logic for rate limits
-        for i in range(3):
-            try:
-                # feature_extraction returns a list of list (if batch) or list (if single)
-                # We need to flatten or pick the first one if wrapped.
-                output = client.feature_extraction(text, model=EMBED_MODEL)
-                
-                # Check if output is a numpy array or list
-                if isinstance(output, np.ndarray):
-                    return output.tolist()
-                return output
-            except Exception as e:
-                if "429" in str(e) or "503" in str(e):
-                    time.sleep(2)
-                    continue
-                raise e
-        return []
-    except Exception as e:
-        sys.stderr.write(f"embed_error: {str(e)}\n")
-        return []
+# Open/create database
+try:
+    db = lancedb.connect(DB_PATH)
+    sys.stderr.write(f"Connected to LanceDB at {DB_PATH}\n")
+except Exception as e:
+    sys.stderr.write(f"Error connecting to DB: {str(e)}\n")
+    db = None
 
-def add_to_index(path_str, content, timestamp=time.time()):
-    try:
-        if not content:
-            return 
-            
-        vector = get_embedding(content)
-        if not vector:
-            return
-
-        data = [{
-            "path": path_str,
-            "content": content,
-            "vector": vector,
-            "timestamp": float(timestamp)
-        }]
-        
-        # Check if table exists, if not create, else add
-        if "files" not in db.table_names():
-            tbl = db.create_table("files", data)
-        else:
-            tbl = db.open_table("files")
-            try:
-                # Append
-                tbl.add(data)
-            except Exception as e:
-                # If dimension mismatch (old 768 from nomic vs 384 from MiniLM)
-                if "dimension mismatch" in str(e).lower():
-                    sys.stderr.write("dimension_mismatch_resetting_db\n")
-                    db.drop_table("files")
-                    tbl = db.create_table("files", data)
-                else:
-                    raise e
-            
-        send_message("indexing_status", False)
-        identify_current_project()
-        
-    except Exception as e:
-        sys.stderr.write(f"index_error: {str(e)}\n")
-
-
-def generate_flash_answer(query, path_str):
-    try:
-        if not os.path.exists(path_str):
-            return 
-
-        with open(path_str, 'r', encoding='utf-8', errors='ignore') as f:
-            content = f.read(1500)
-        
-        messages = [
-            {"role": "system", "content": "You are a helpful assistant. Answer the query based on the content provided in one short sentence."},
-            {"role": "user", "content": f"Content: {content}\n\nQuery: {query}"}
-        ]
-        
-        try:
-            response = client.chat_completion(messages=messages, model=SUMMARY_MODEL, max_tokens=50)
-            answer = response.choices[0].message.content.strip()
-            send_message("flash_summary", answer)
-        except Exception as e:
-            if "429" in str(e):
-                send_message("flash_summary", "Brain is resting... (Rate Limit)")
-            else:
-                 sys.stderr.write(f"gen_error: {str(e)}\n")
-
-    except Exception as e:
-        sys.stderr.write(f"rag_error: {str(e)}\n")
-
-CHAT_HISTORY = []
-
-def handle_chat(query, active_app=""):
-    try:
-        # 1. Append User Message
-        CHAT_HISTORY.append({"role": "user", "content": query})
-        
-        # 2. Limit history window (last 10 turns)
-        if len(CHAT_HISTORY) > 10:
-            CHAT_HISTORY.pop(0)
-
-        # 3. Build Messages for OpenRouter
-        messages = [
-            {"role": "system", "content": "You are Context Assistant, a helpful AI that helps the user with their work. Be concise and friendly."}
-        ]
-        messages.extend(CHAT_HISTORY)
-        
-        # 4. Call Groq API
-        try:
-            response = requests.post(
-                f"{GROQ_BASE_URL}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {GROQ_API_KEY}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": CHAT_MODEL,
-                    "messages": messages,
-                    "max_tokens": 200,
-                    "temperature": 0.7
-                },
-                timeout=30
-            )
-            
-            response.raise_for_status()  # Raise error for bad status codes
-            result = response.json()
-            
-            # Debug: Check response structure
-            if 'choices' not in result:
-                sys.stderr.write(f"ERROR: No 'choices' in response. Got keys: {list(result.keys())}\n")
-                sys.stderr.write(f"Full response: {str(result)[:500]}\n")
-                send_message("chat_response", f"API response error: {str(result)[:200]}")
-                return
-            
-            answer = result['choices'][0]['message']['content'].strip()
-            
-            # 5. Append Assistant Message
-            CHAT_HISTORY.append({"role": "assistant", "content": answer})
-            
-            send_message("chat_response", answer)
-            
-        except requests.exceptions.Timeout:
-            send_message("chat_response", "Request timed out. Please try again.")
-        except requests.exceptions.HTTPError as e:
-            error_msg = str(e)
-            if e.response is not None:
-                try:
-                    error_detail = e.response.json()
-                    error_msg = f"API Error: {error_detail.get('error', {}).get('message', str(e))}"
-                except:
-                    pass
-            send_message("chat_response", error_msg)
-        except Exception as e:
-            error_msg = str(e)
-            sys.stderr.write(f"gen_error: {error_msg}\n")
-            send_message("chat_response", f"Error: {error_msg[:200]}")
-
-    except Exception as e:
-         sys.stderr.write(f"chat_error: {str(e)}\n")
-
-def query_index(query_text, active_app=""):
-    try:
-        if "files" not in db.table_names():
-            return []
-            
-        tbl = db.open_table("files")
-        query_vector = get_embedding(query_text)
-        
-        if not query_vector:
-             return []
-
-        # LanceDB search handles the vector dimension check
-        results = tbl.search(query_vector).limit(20).to_pandas()
-        
-        if results.empty:
-            return []
-            
-        current_time = time.time()
-        
-        # Decay: files from last 24h (86400s) get boost.
-        results['_distance'] = results.get('_distance', 1.0) 
-        results['age_days'] = (current_time - results['timestamp']) / 86400
-        results['decay_factor'] = 1 / (1 + results['age_days'])
-        
-        # Context Boost
-        results['context_boost'] = 1.0
-        
-        if active_app:
-            app_lower = active_app.lower()
-            if "code" in app_lower: 
-                mask = results['path'].str.lower().str.endswith(('.py', '.js', '.json', '.ts', '.html', '.css'))
-                results.loc[mask, 'context_boost'] = 1.2
-            elif "chrome" in app_lower or "edge" in app_lower or "firefox" in app_lower:
-                mask = results['path'].str.lower().str.endswith(('.md', '.pdf', '.txt'))
-                results.loc[mask, 'context_boost'] = 1.2
-        
-        results['final_score'] = (1 / (1 + results['_distance'])) * results['decay_factor'] * results['context_boost']
-        
-        results = results.sort_values('final_score', ascending=False).head(5)
-        
-        return results[['path', 'content']].to_dict(orient='records')
-    except Exception as e:
-        sys.stderr.write(f"search_error: {str(e)}\n")
-        return []
-
-def identify_current_project():
-    try:
-        if "files" not in db.table_names():
-            return
-
-        tbl = db.open_table("files")
-        
-        df = tbl.to_pandas() 
-        if df.empty:
-            return
-            
-        recent_files = df.sort_values('timestamp', ascending=False).head(10)
-        paths = recent_files['path'].tolist()
-        
-        folders = [os.path.basename(os.path.dirname(p)) for p in paths]
-        common_folder = Counter(folders).most_common(1)
-        
-        tag = "General"
-        if common_folder:
-            tag = common_folder[0][0]
-            
-        send_message("project_tag", f"Project: {tag}")
-        
-    except Exception as e:
-        sys.stderr.write(f"project_id_error: {str(e)}\n")
-
-# %% bridge
-def send_message(msg_type, data):
-    msg = json.dumps({"type": msg_type, "data": data})
-    sys.stdout.write(msg + "\n")
-    sys.stdout.flush()
-
-# %% message_handlers
-
-# File tracking: file_id -> {path, indexed_at, status}
+# Global registries
 FILE_REGISTRY = {}
+INDEX_QUEUE = queue.Queue()
+CHAT_CANCEL_FLAG = threading.Event()
 
-def handle_file_add(message):
-    """Handle file import and indexing"""
+# %% helper_functions
+def send_message(msg_type, data):
+    """Send JSON message to stdout (thread-safe)"""
     try:
-        file_id = message.get('file_id')
-        path = message.get('path')
-        
-        if not file_id or not path:
-            send_error('file_add', 'Missing file_id or path')
-            return
-        
-        # Register file
-        FILE_REGISTRY[file_id] = {
-            'path': path,
-            'indexed_at': None,
-            'status': 'indexing'
-        }
-        
-        # Read and index content
-        try:
-            if os.path.isfile(path):
-                with open(path, 'r', encoding='utf-8') as f:
-                    content = f.read()
-            elif os.path.isdir(path):
-                # For folders, index all files recursively
-                content = ""
-                for root, dirs, files in os.walk(path):
-                    for file in files:
-                        if file.endswith(('.py', '.js', '.jsx', '.ts', '.tsx', '.txt', '.md')):
-                            file_path = os.path.join(root, file)
-                            try:
-                                with open(file_path, 'r', encoding='utf-8') as f:
-                                    content += f"\n\n# File: {file_path}\n" + f.read()
-                            except:
-                                pass
-            else:
-                send_indexed(file_id, 'error', 'Path not found')
-                return
-            
-            # Get embedding and store
-            vector = get_embedding(content[:5000])  # Limit content
-            if not vector:
-                send_indexed(file_id, 'error', 'Embedding failed')
-                return
-            
-            data = [{
-                "file_id": file_id,
-                "path": path,
-                "content": content[:2000],  # Store sample
-                "vector": vector,
-                "timestamp": float(time.time())
-            }]
-            
-            # Add to database
-            if "files" not in db.table_names():
-                db.create_table("files", data)
-            else:
-                tbl = db.open_table("files")
-                tbl.add(data)
-            
-            # Update registry
-            FILE_REGISTRY[file_id]['indexed_at'] = time.time()
-            FILE_REGISTRY[file_id]['status'] = 'indexed'
-            
-            send_indexed(file_id, 'indexed')
-            
-        except Exception as e:
-            sys.stderr.write(f"index_content_error: {str(e)}\n")
-            send_indexed(file_id, 'error', str(e))
-            
+        msg = {"type": msg_type, "data": data}
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
     except Exception as e:
-        sys.stderr.write(f"handle_file_add_error: {str(e)}\n")
-        send_error('file_add', str(e))
+        sys.stderr.write(f"send_message_error: {str(e)}\n")
 
-def handle_file_remove(message):
-    """Handle file removal from index"""
-    try:
-        file_id = message.get('file_id')
-        
-        if not file_id:
-            send_error('file_remove', 'Missing file_id')
-            return
-        
-        # Remove from registry
-        if file_id in FILE_REGISTRY:
-            del FILE_REGISTRY[file_id]
-        
-        # Remove from database
-        if "files" in db.table_names():
-            tbl = db.open_table("files")
-            # Filter out the file_id
-            tbl.delete(f"file_id = '{file_id}'")
-        
-        sys.stderr.write(f"File removed: {file_id}\n")
-        
-    except Exception as e:
-        sys.stderr.write(f"handle_file_remove_error: {str(e)}\n")
-        send_error('file_remove', str(e))
-
-def handle_file_reindex(message):
-    """Handle file re-indexing"""
-    try:
-        file_id = message.get('file_id')
-        path = message.get('path')
-        
-        if not file_id or not path:
-            send_error('file_reindex', 'Missing file_id or path')
-            return
-        
-        # Remove old entry
-        handle_file_remove({'file_id': file_id})
-        
-        # Re-add
-        handle_file_add({
-            'file_id': file_id,
-            'path': path,
-            'timestamp': time.time()
-        })
-        
-    except Exception as e:
-        sys.stderr.write(f"handle_file_reindex_error: {str(e)}\n")
-        send_error('file_reindex', str(e))
-
-def handle_search(message):
-    """Handle semantic search"""
-    try:
-        query = message.get('query', '')
-        results = query_index(query, message.get('active_app', ''))
-        send_message("search_results", results)
-    except Exception as e:
-        sys.stderr.write(f"handle_search_error: {str(e)}\n")
-        send_error('search', str(e))
-
-# %% helper_messages
-
-def send_indexed(file_id, status, error_msg=None):
-    """Send file indexed confirmation"""
-    data = {
-        "file_id": file_id,
-        "status": status,
-        "timestamp": time.time()
-    }
-    if error_msg:
-        data['error'] = error_msg
-    send_message("file_indexed", data)
-
-def send_error(context, error_msg):
+def send_error(context, message):
     """Send error message"""
     send_message("error", {
         "context": context,
-        "message": error_msg,
+        "message": message,
         "timestamp": time.time()
     })
 
+def get_embedding(text):
+    """Get embedding vector for text"""
+    if not model:
+        return None
+    try:
+        return model.encode(text).tolist()
+    except Exception as e:
+        sys.stderr.write(f"embedding_error: {str(e)}\n")
+        return None
+
+def is_text_file(path):
+    """Check if file is supported text format"""
+    return str(path).lower().endswith(ALLOWED_EXTENSIONS)
+
+def infer_category(path):
+    """Infer file category from extension"""
+    ext = os.path.splitext(path)[1].lower()
+    if path.endswith('.gitignore') or path.endswith('.env'):
+        return 'config'
+        
+    for cat, exts in CATEGORY_MAP.items():
+        if ext in exts:
+            return cat
+    return 'other'
+
+# %% indexing_logic
+def process_indexing_queue():
+    """Background worker to process file indexing tasks"""
+    while True:
+        try:
+            task = INDEX_QUEUE.get()
+            if task is None:
+                break
+            
+            msg_type, payload = task
+            
+            if msg_type == 'add':
+                index_file(payload)
+            elif msg_type == 'remove':
+                remove_file(payload)
+            
+            INDEX_QUEUE.task_done()
+        except Exception as e:
+            sys.stderr.write(f"indexing_queue_error: {str(e)}\n")
+
+def index_file(payload):
+    """Actual heavy indexing logic"""
+    file_id = payload.get('file_id')
+    path = payload.get('path')
+    
+    try:
+        sys.stderr.write(f"Indexing started: {path}\n")
+        
+        file_size = 0
+        if os.path.isfile(path):
+            file_size = os.path.getsize(path)
+            
+        category = infer_category(path)
+        is_binary = category == 'asset' or not is_text_file(path)
+        
+        # Determine if we should read content
+        # Only read if supported text and not explicit binary
+        should_read = is_text_file(path) and not is_binary
+        
+        content = ""
+        
+        # Update registry immediately (Memory Layer)
+        FILE_REGISTRY[file_id] = {
+            "path": path,
+            "size": file_size,
+            "category": category,
+            "binary": is_binary,
+            "indexed_at": time.time(),
+            "status": "indexing" 
+        }
+
+        if not should_read:
+            sys.stderr.write(f"Skipping content read for: {path} ({category})\n")
+            FILE_REGISTRY[file_id]["status"] = "indexed"
+            send_message("file_indexed", {
+                "file_id": file_id,
+                "status": "indexed", 
+                "timestamp": time.time()
+            })
+            return
+
+        # Read content
+        if os.path.isfile(path):
+            with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()[:10000] # Bounded read
+        elif os.path.isdir(path):
+            FILE_REGISTRY[file_id]["category"] = "folder"
+            IGNORED_DIRS = {'.git', 'node_modules', 'venv', '.venv', '__pycache__', 'dist', 'build', '.next', '.idea', '.vscode'}
+            
+            for root, dirs, files in os.walk(path):
+                # Modify dirs in-place to skip ignored directories
+                dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
+                
+                for file in files:
+                    if file.lower().endswith(ALLOWED_EXTENSIONS):
+                        file_path = os.path.join(root, file)
+                        try:
+                            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                                # Start of file marker logic
+                                content += f"\n\n# {file_path}\n" + f.read()[:2000]
+                        except:
+                            pass
+        
+        # Get embedding
+        if content.strip():
+            vector = get_embedding(content)
+            if vector and db:
+                data = [{
+                    "file_id": file_id,
+                    "path": path,
+                    "content": content[:2000], 
+                    "vector": vector,
+                    "timestamp": time.time()
+                }]
+                
+                if "files" not in db.list_tables():
+                    db.create_table("files", data)
+                else:
+                    tbl = db.open_table("files")
+                    tbl.add(data)
+        
+        # Finalize registry status
+        FILE_REGISTRY[file_id]["status"] = "indexed"
+        
+        send_message("file_indexed", {
+            "file_id": file_id,
+            "status": "indexed",
+            "timestamp": time.time()
+        })
+        sys.stderr.write(f"Indexing done: {path}\n")
+        
+    except Exception as e:
+         sys.stderr.write(f"index_file_error: {str(e)}\n")
+         if file_id in FILE_REGISTRY:
+             FILE_REGISTRY[file_id]["status"] = "error"
+             
+         send_message("file_indexed", {
+            "file_id": file_id,
+            "status": "error",
+            "error": str(e)
+        })
+
+def remove_file(payload):
+    """Remove file from index"""
+    file_id = payload.get('file_id')
+    try:
+        if file_id in FILE_REGISTRY:
+            del FILE_REGISTRY[file_id]
+            
+        if db and "files" in db.list_tables():
+            tbl = db.open_table("files")
+            tbl.delete(f"file_id = '{file_id}'")
+            
+        send_message("file_removed", {"file_id": file_id})
+        
+    except Exception as e:
+        sys.stderr.write(f"remove_file_error: {str(e)}\n")
+
+# %% intent_logic
+def detect_intent(query):
+    """
+    Heuristic intent detection.
+    Returns: (intent, confidence)
+    """
+    query_lower = query.lower()
+    
+    # 0. Workspace Stats / Project Info
+    if any(k in query_lower for k in ['workspace', 'project info', 'what files', 'overview', 'stats']):
+        return 'workspace_stats', 0.95
+        
+    # 0.5 Category Query
+    if any(k in query_lower for k in ['config files', 'code files', 'documents', 'images', 'data files']):
+        return 'category_query', 0.9
+    
+    # 1. Summarization
+    if any(k in query_lower for k in ['summarize', 'explain', 'what is in', 'read']):
+        return 'summarize_file', 0.9
+        
+    # 2. Search / Finding
+    if any(k in query_lower for k in ['search', 'find', 'locate', 'where is', 'look for']):
+        return 'search_files', 0.9
+        
+    # 3. Listing (explicit)
+    if any(k in query_lower for k in ['list files', 'show files', 'index']):
+        return 'list_files', 0.9
+        
+    # 4. Contextual Search
+    if any(k in query_lower for k in ['code', 'function', 'class', 'import', 'def ']):
+        return 'search_files', 0.7
+        
+    # 5. Default
+    return 'general_chat', 0.5
+
+# %% chat_logic
+def handle_chat(msg):
+    """Orchestrator for chat requests"""
+    query = msg.get('query', '')
+    CHAT_CANCEL_FLAG.clear()
+    
+    sys.stderr.write(f"Chat request: {query}\n")
+    
+    try:
+        # 1. Detect Intent
+        intent, confidence = detect_intent(query)
+        sys.stderr.write(f"Intent detected: {intent} ({confidence})\n")
+        
+        response = {
+            "answer": "",
+            "sources": [],
+            "intent": intent
+        }
+        
+        # 2. Route
+        if intent == 'workspace_stats':
+            response = run_workspace_stats()
+        elif intent == 'category_query':
+            response = run_category_query(query)
+        elif intent == 'search_files':
+            response = run_search_intent(query)
+        elif intent == 'summarize_file':
+            response = run_summarize_intent(query)
+        elif intent == 'list_files':
+            response = run_list_intent()
+        else:
+            response = run_general_chat(query)
+            
+        # 3. Send Response (TERMINAL)
+        if not CHAT_CANCEL_FLAG.is_set():
+            send_message("chat_response", response)
+        else:
+            send_message("chat_cancelled", {})
+            
+    except Exception as e:
+        sys.stderr.write(f"Chat error: {str(e)}\n")
+        # Ensure terminal error response
+        send_error("chat", f"Internal error processing request: {str(e)}")
+
+def run_workspace_stats():
+    """Analyze workspace metadata"""
+    if not FILE_REGISTRY:
+        return {"answer": "Your workspace is empty. Add files to get started.", "sources": []}
+        
+    total_files = len(FILE_REGISTRY)
+    categories = {}
+    
+    for meta in FILE_REGISTRY.values():
+        cat = meta.get('category', 'other')
+        categories[cat] = categories.get(cat, 0) + 1
+        
+    breakdown = "\n".join([f"- **{cat.title()}**: {count}" for cat, count in categories.items()])
+    
+    answer = f"**Workspace Overview**\n\nI am tracking **{total_files}** files in this workspace.\n\n{breakdown}"
+    
+    return {"answer": answer, "sources": []}
+
+def run_category_query(query):
+    """Filter files by category"""
+    query_lower = query.lower()
+    target_cat = None
+    
+    # Map query terms to categories
+    if 'config' in query_lower: target_cat = 'config'
+    elif 'code' in query_lower: target_cat = 'code'
+    elif 'doc' in query_lower: target_cat = 'doc'
+    elif 'image' in query_lower or 'asset' in query_lower: target_cat = 'asset'
+    elif 'data' in query_lower: target_cat = 'data'
+    elif 'web' in query_lower: target_cat = 'web'
+    
+    if not target_cat:
+        return {"answer": "I wasn't sure which category needed. Try asking for 'config files', 'code files', or 'documents'.", "sources": []}
+        
+    matches = []
+    for fid, meta in FILE_REGISTRY.items():
+        if meta.get('category') == target_cat:
+            matches.append(meta)
+            
+    if not matches:
+        return {"answer": f"I didn't find any **{target_cat}** files in the index.", "sources": []}
+        
+    file_list = "\n".join([f"- {os.path.basename(m['path'])}" for m in matches[:10]])
+    if len(matches) > 10:
+        file_list += f"\n...and {len(matches) - 10} more."
+        
+    return {"answer": f"Found **{len(matches)}** {target_cat} files:\n\n{file_list}", "sources": []}
+
+def run_search_intent(query):
+    """Execute search and return structured response"""
+    sources = []
+    context_text = ""
+    
+    if db and "files" in db.list_tables():
+        vec = get_embedding(query)
+        if vec:
+            results = db.open_table("files").search(vec).limit(5).to_list()
+            for r in results:
+                sources.append({
+                    "file_id": r['file_id'],
+                    "path": r['path'],
+                    "relevance": 1.0 - float(r['_distance']),
+                    "snippet": r['content'][:200]
+                })
+                context_text += f"- {r['path']}\n"
+    
+    if sources:
+        answer = f"I found {len(sources)} relevant files for your search:\n\n"
+        for s in sources:
+            answer += f"**{os.path.basename(s['path'])}**\n> {s['snippet']}...\n\n"
+    else:
+        answer = f"I searched your indexed files but couldn't find anything matching '{query}'."
+        
+    return {"answer": answer, "sources": sources}
+
+def run_summarize_intent(query):
+    """Summarize specific file (bounded)"""
+    sources = []
+    
+    target_file = None
+    query_lower = query.lower()
+    
+    # 1. Direct path/name match
+    for meta in FILE_REGISTRY.values():
+        path = meta['path']
+        name = os.path.basename(path).lower()
+        if name in query_lower:
+            target_file = meta
+            break
+            
+    # 2. Fallback to vector search handled carefully
+    if not target_file:
+         if db and "files" in db.list_tables():
+            vec = get_embedding(query)
+            if vec:
+                results = db.open_table("files").search(vec).limit(1).to_list()
+                if results:
+                    fid = results[0]['file_id']
+                    if fid in FILE_REGISTRY:
+                        target_file = FILE_REGISTRY[fid]
+
+    if target_file:
+        # CHECK GUARDRAIL
+        if target_file.get('binary'):
+            return {
+                "answer": f"I cannot summarize **{os.path.basename(target_file['path'])}** because it is a binary file ({target_file.get('category')}).", 
+                "sources": []
+            }
+            
+        path = target_file['path']
+        if not is_text_file(path):
+             return {
+                "answer": f"I cannot summarize **{os.path.basename(path)}** because it format is not supported for reading.", 
+                "sources": []
+            }
+
+        content = ""
+        # Prefer DB
+        if db:
+             try:
+                 with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                     content = f.read()[:2000]
+             except:
+                 pass
+        
+        if not content:
+             return {"answer": f"Could not read content of {os.path.basename(path)}.", "sources": []}
+
+        lines = content.split('\n')
+        stats = f"Lines: {len(lines)}, Chars: {len(content)}"
+        summary = f"**Summary of {os.path.basename(path)}**\n\n{stats}\n\n**Preview:**\n```\n{content[:500]}...\n```"
+        
+        sources.append({
+            "file_id": list(FILE_REGISTRY.keys())[list(FILE_REGISTRY.values()).index(target_file)],
+            "path": path,
+            "relevance": 1.0
+        })
+        return {"answer": summary, "sources": sources}
+
+    return {"answer": "I couldn't identify which file you want to summarize. Please specify a valid file name.", "sources": []}
+
+def run_list_intent():
+    """List all indexed files"""
+    count = len(FILE_REGISTRY)
+    if count == 0:
+         return {"answer": "Use the 'Add Files' button to add content to your workspace.", "sources": []}
+         
+    files_list = ""
+    for fid, meta in FILE_REGISTRY.items():
+        is_bin = " (Binary)" if meta.get('binary') else ""
+        cat = meta.get('category', '')
+        files_list += f"- {os.path.basename(meta['path'])} [{cat}]{is_bin}\n"
+        
+    answer = f"**Indexed Files ({count})**:\n\n{files_list}"
+    return {"answer": answer, "sources": []}
+
+def run_general_chat(query):
+    """Safe general chat fallback"""
+    return {
+        "answer": "I can help you manage and search your local files. Try asking me:\n\n- **Workspace stats:** 'What is in this workspace?'\n- **Category search:** 'Show me config files'\n- **Search:** 'Search for auth'\n- **Summarize:** 'Summarize app.js'",
+        "sources": []
+    }
+
+def handle_search(msg):
+    """Handle instant search (legacy/sidebar)"""
+    query = msg.get('query', '')
+    try:
+        results = []
+        if db and "files" in db.list_tables():
+            vec = get_embedding(query)
+            if vec:
+                hits = db.open_table("files").search(vec).limit(5).to_list()
+                for h in hits:
+                     results.append({
+                        "file_id": h.get("file_id"),
+                        "path": h.get("path"),
+                        "score": float(h.get("_distance", 0)),
+                        "snippet": h.get("content", "")[:100]
+                    })
+        send_message("search_results", results)
+    except Exception as e:
+        send_error("search", str(e))
+
+# %% main_loop
 def main():
-    """Message-driven main loop"""
-    sys.stderr.write("Python indexer started (message-driven mode)\n")
+    # Start background indexer
+    indexer_thread = threading.Thread(target=process_indexing_queue, daemon=True)
+    indexer_thread.start()
+    
+    sys.stderr.write("Python worker ready (Phase 4).\n")
     
     while True:
         try:
             line = sys.stdin.readline()
-            if not line:
-                break
+            if not line: break
             
-            line = line.strip()
-            if not line:
-                continue
-                
-            msg = json.loads(line)
+            msg = json.loads(line.strip())
             msg_type = msg.get('type')
             
-            # Message dispatcher
             if msg_type == 'file_add':
-                handle_file_add(msg)
-                
+                INDEX_QUEUE.put(('add', msg))
+            
             elif msg_type == 'file_remove':
-                handle_file_remove(msg)
-                
+                INDEX_QUEUE.put(('remove', msg))
+            
             elif msg_type == 'file_reindex':
-                handle_file_reindex(msg)
+                 INDEX_QUEUE.put(('remove', msg))
+                 INDEX_QUEUE.put(('add', msg))
             
             elif msg_type == 'chat':
-                active_app = msg.get('active_app', "")
-                handle_chat(msg['query'], active_app)
+                threading.Thread(target=handle_chat, args=(msg,), daemon=True).start()
+            
+            elif msg_type == 'chat_cancel':
+                CHAT_CANCEL_FLAG.set()
+                sys.stderr.write("Chat cancellation requested\n")
             
             elif msg_type == 'search':
                 handle_search(msg)
 
-            elif msg_type == 'summarize':
-                generate_flash_answer(msg['query'], msg['path'])
-            
-            else:
-                sys.stderr.write(f"Unknown message type: {msg_type}\n")
-                
         except json.JSONDecodeError:
-            sys.stderr.write("invalid_json_input\n")
+            pass
         except Exception as e:
-            sys.stderr.write(f"loop_error: {str(e)}\n")
+            sys.stderr.write(f"Main loop error: {str(e)}\n")
 
 if __name__ == "__main__":
     main()

@@ -5,7 +5,8 @@ const ALLOWED_SEND = [
     'file:import_dialog',
     'file:remove',
     'file:reindex',
-    'chat:send'
+    'chat:send',
+    'chat:cancel'
 ];
 
 const ALLOWED_RECEIVE = [
@@ -27,6 +28,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
     // Chat operations
     sendChat: (message) => ipcRenderer.send('chat:send', { message }),
+    cancelChat: () => ipcRenderer.send('chat:cancel'),
 
     // Event listeners with cleanup
     on: (channel, callback) => {

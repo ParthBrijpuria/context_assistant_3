@@ -5,6 +5,18 @@ import FileCard from './FileCard';
 export default function Workspace() {
     const { sidebar, workspace } = useStore();
 
+    // Auto-scroll to selected file
+    React.useEffect(() => {
+        if (workspace.selected_file) {
+            const el = document.getElementById(`file-card-${workspace.selected_file}`);
+            if (el) {
+                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+        }
+    }, [workspace.selected_file]);
+
+    // ... existing handlers ...
+
     const handleImportFiles = async () => {
         await window.electronAPI.importFiles();
     };
@@ -19,6 +31,7 @@ export default function Workspace() {
       ${sidebar.is_open ? 'ml-80' : 'ml-0'}
       h-screen overflow-y-auto
     `}>
+            {/* ... header ... */}
             <div className="p-8">
                 <div className="mb-6 flex items-center justify-between">
                     <div>
@@ -83,7 +96,11 @@ export default function Workspace() {
                 ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                         {workspace.files.map(file => (
-                            <FileCard key={file.id} file={file} />
+                            <FileCard
+                                key={file.id}
+                                file={file}
+                                isSelected={workspace.selected_file === file.id}
+                            />
                         ))}
                     </div>
                 )}

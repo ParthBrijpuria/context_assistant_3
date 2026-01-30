@@ -72,15 +72,30 @@ function start_python_process() {
 
             try {
                 const message = JSON.parse(line)
+                console.log('[Python] Received message:', message.type, JSON.stringify(message).substring(0, 100))
 
                 // Forward Python messages to renderer
                 if (message.type === 'chat_response') {
+                    console.log('[Main] Forwarding chat response to renderer')
                     main_window?.webContents.send('chat:response', {
                         message: message.data,
                         timestamp: Date.now()
                     })
+                } else if (message.type === 'chat_cancelled') {
+                    console.log('[Main] Chat cancelled by Python')
+                    main_window?.webContents.send('chat:thinking', { status: false })
                 } else if (message.type === 'file_indexed') {
                     main_window?.webContents.send('file:indexed', message.data)
+                } else if (message.type === 'error') {
+                    console.log('[Main] Received error from Python:', message.data)
+                    main_window?.webContents.send('chat:thinking', { status: false })
+                    main_window?.webContents.send('chat:response', {
+                        message: {
+                            answer: `I encountered an internal error: ${message.data.message}`,
+                            sources: []
+                        },
+                        timestamp: Date.now()
+                    })
                 }
             } catch (e) {
                 console.log('[Python Output]:', line)
@@ -90,8 +105,9 @@ function start_python_process() {
 
     python_process.stderr.on('data', (data) => {
         const error = data.toString()
+        console.error('[Python Stderr]:', error) // Log everything
         if (error.includes('gen_error:') || error.includes('chat_error:')) {
-            console.error('[Python Error]:', error)
+            // Can add specific logic here if needed
         }
     })
 
@@ -185,12 +201,13 @@ ipcMain.on('file:reindex', (event, { file_id }) => {
         path: permission.path,
         timestamp: Date.now()
     })
-
-    event.sender.send('chat:thinking', { status: true })
 })
 
 // Chat message
+// Chat message
 ipcMain.on('chat:send', (event, { message }) => {
+    console.log('[Main] Received chat message:', message)
+
     // Notify thinking state
     event.sender.send('chat:thinking', { status: true })
 
@@ -198,8 +215,16 @@ ipcMain.on('chat:send', (event, { message }) => {
     send_to_python({
         type: 'chat',
         query: message,
-        active_app: '' // Could be extended with active window detection
+        active_app: ''
     })
+})
+
+// Chat cancellation
+ipcMain.on('chat:cancel', (event) => {
+    console.log('[Main] Sending chat:cancel to Python')
+    send_to_python({ type: 'chat_cancel' })
+    // Immediately stop thinking state in UI
+    event.sender.send('chat:thinking', { status: false })
 })
 
 // %% app_lifecycle
