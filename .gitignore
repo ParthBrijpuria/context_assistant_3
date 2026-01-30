@@ -1,0 +1,44 @@
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+
+# Build outputs
+dist/
+.cache/
+
+# Environment variables and secrets
+.env
+.env.local
+*.key
+node_modules/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Electron
+out/
+
+# LanceDB
+brain/.context_data/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Test files
+test_*.py
+api_response.txt
+error_log.txt
+openrouter_test_output.txt
+
+# Config (may contain sensitive data)
+antigravity.config.json

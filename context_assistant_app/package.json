@@ -1,0 +1,15 @@
+{
+    "name": "context-assistant",
+    "version": "1.0.0",
+    "description": "Local-first context assistant with Antigravity framework",
+    "main": "controller.js",
+    "scripts": {
+        "start": "electron ."
+    },
+    "dependencies": {
+        "chokidar": "^3.5.3"
+    },
+    "devDependencies": {
+        "electron": "^28.1.0"
+    }
+}

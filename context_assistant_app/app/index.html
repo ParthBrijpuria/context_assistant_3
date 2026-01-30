@@ -1,0 +1,65 @@
+<!-- %% html_root -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <!-- %% head -->
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Context Assistant</title>
+
+    <!-- %% tailwind -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- %% tailwind_config -->
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    backdropBlur: {
+                        xl: '24px',
+                    }
+                }
+            }
+        }
+    </script>
+</head>
+
+<body class="bg-neutral-900 text-neutral-100 min-h-screen flex items-center justify-center">
+
+    <!-- %% container -->
+    <div class="w-full max-w-xl px-6">
+
+        <!-- %% search_bar -->
+        <input
+            id="search_input"
+            type="text"
+            placeholder="Search your system…"
+            class="
+                w-full
+                px-5
+                py-4
+                rounded-xl
+                bg-white/10
+                backdrop-blur-xl
+                border
+                border-white/20
+                focus:outline-none
+                focus:ring-2
+                focus:ring-white/30
+                text-lg
+                shadow-xl
+            "
+        />
+
+        <!-- %% results -->
+        <div
+            id="results_container"
+            class="mt-6 space-y-3 text-sm"
+        ></div>
+
+    </div>
+
+    <!-- %% scripts -->
+    <script src="./renderer.js"></script>
+</body>
+</html>
